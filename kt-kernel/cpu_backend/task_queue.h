@@ -28,6 +28,10 @@ class TaskQueue {
 
   void sync(size_t allow_n_pending);
 
+  // true when every enqueued task has finished (Prism flag-sync: the coordinator runs tasks inline and
+  // must not overlap a task still running on the queue worker).
+  bool idle() const { return pending.load(std::memory_order_acquire) == 0; }
+
  private:
   struct Node {
     std::function<void()> task;
