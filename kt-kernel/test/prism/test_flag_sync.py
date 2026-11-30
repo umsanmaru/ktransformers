@@ -178,3 +178,26 @@ def test_restart_and_double_start():
     ci.flag_sync_stop()
     assert not ci.flag_sync_running()
     ci.flag_sync_stop()                            # idempotent
+
+
+def test_watchdog_unblocks_a_stuck_site(monkeypatch):
+    """A site that cannot finish within KT_FLAG_TIMEOUT_MS (here: stuck behind a long queue backlog) gets its
+    done word written by the watchdog, and the error is counted, so a GPU wait cannot hang forever."""
+    monkeypatch.setenv("KT_FLAG_TIMEOUT_MS", "100")
+    ci = kt_kernel_ext.CPUInfer(THREADS)
+    ci.flag_sync_start(-1, 20000, 50, False)
+    try:
+        moe, _ = _moe(ci, seed=7)
+        b = _Buffers(1, seed=7)
+        q = _Buffers(16, seed=8)
+        site = ci.flag_register_site([b.gu_task(moe)])
+        t0 = time.perf_counter()
+        while time.perf_counter() - t0 < 0.05:
+            for _ in range(200):
+                ci.submit(q.gu_task(moe))         # backlog: the coordinator waits for the queue to drain
+        _ring(ci, site, timeout_us=30_000_000)
+        ci.sync()
+        assert ci.flag_stats()[1] >= 1
+        assert "watchdog" in ci.flag_take_error()
+    finally:
+        ci.flag_sync_stop()

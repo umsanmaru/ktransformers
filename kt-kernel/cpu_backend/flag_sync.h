@@ -19,6 +19,11 @@
 // The coordinator spins (pause) for spin_us after its last doorbell, then polls with idle_sleep_us sleeps,
 // so an idle server does not burn a core. It should own a core that no kt worker and no server thread uses.
 //
+// Watchdog (KT_FLAG_TIMEOUT_MS, default 10000; 0 = off): a separate thread checks every ~50 ms. If a doorbell
+// stays unanswered, or one site runs, longer than the timeout, it logs an error and writes done itself so the
+// GPU stream cannot hang forever (that step's partial is then undefined; errors are counted). A late
+// coordinator write of the same id afterwards is harmless: the GPU resets done and waits for a new id.
+//
 // device_flags=false allocates the two words in ordinary memory: the protocol can then be driven from the
 // host (ring_host/wait_host) for CPU-only tests and micro-benchmarks, without a CUDA context.
 #ifndef CPUINFER_FLAG_SYNC_H
@@ -142,12 +147,16 @@ class FlagSync {
     runner_ = std::move(runner);
     stop_.store(false, std::memory_order_release);
     thread_ = std::thread([this] { loop_(); });
+    const char* to = std::getenv("KT_FLAG_TIMEOUT_MS");
+    timeout_ns_ = (to ? std::strtoll(to, nullptr, 10) : 10000LL) * 1000000LL;
+    if (timeout_ns_ > 0) watchdog_ = std::thread([this] { watchdog_loop_(); });
   }
 
   void stop() {
     if (!thread_.joinable()) return;
     stop_.store(true, std::memory_order_release);
     thread_.join();
+    if (watchdog_.joinable()) watchdog_.join();
     free_words_();
   }
 
@@ -241,11 +250,46 @@ class FlagSync {
         continue;
       }
       __atomic_store_n(ready_, 0u, __ATOMIC_RELAXED);  // before done: the GPU rings again only after done
+      busy_site_.store(v, std::memory_order_relaxed);
+      busy_since_.store(now_ns(), std::memory_order_release);
       serve_(v);
+      busy_since_.store(0, std::memory_order_release);
       __atomic_store_n(done_, v, __ATOMIC_RELEASE);
       served_.fetch_add(1, std::memory_order_relaxed);
       last = now_ns();
       polls = 0;
+    }
+  }
+
+  void watchdog_loop_() {
+    pthread_setname_np(pthread_self(), "kt_flag_wdog");
+    uint32_t seen_ready = 0;
+    uint64_t seen_served = 0;
+    int64_t ready_since = 0;
+    while (!stop_.load(std::memory_order_acquire)) {
+      struct timespec ts{0, 50000000L};
+      nanosleep(&ts, nullptr);
+      const int64_t now = now_ns();
+      const int64_t b = busy_since_.load(std::memory_order_acquire);
+      if (b != 0 && now - b > timeout_ns_) {               // one site running too long
+        const uint32_t v = busy_site_.load(std::memory_order_relaxed);
+        fail_("watchdog: site " + std::to_string(v) + " running > timeout; done written to unblock the GPU");
+        __atomic_store_n(done_, v, __ATOMIC_RELEASE);
+        busy_since_.store(now, std::memory_order_release);  // report again only after another timeout
+        continue;
+      }
+      const uint32_t r = __atomic_load_n(ready_, __ATOMIC_ACQUIRE);  // doorbell nobody picks up
+      const uint64_t sv = served_.load(std::memory_order_relaxed);
+      if (r == 0 || r != seen_ready || sv != seen_served) {
+        seen_ready = r;
+        seen_served = sv;
+        ready_since = now;
+      } else if (now - ready_since > timeout_ns_) {
+        fail_("watchdog: doorbell " + std::to_string(r) + " unanswered > timeout; done written to unblock the GPU");
+        __atomic_store_n(ready_, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(done_, r, __ATOMIC_RELEASE);
+        seen_ready = 0;
+      }
     }
   }
 
@@ -337,6 +381,10 @@ class FlagSync {
   int64_t sleep_ns_ = 50000;
   Runner runner_;
   std::thread thread_;
+  std::thread watchdog_;
+  int64_t timeout_ns_ = 0;
+  std::atomic<int64_t> busy_since_{0};
+  std::atomic<uint32_t> busy_site_{0};
   std::atomic<bool> stop_{false};
   std::atomic<uint64_t> served_{0};
   std::atomic<uint64_t> errors_{0};
