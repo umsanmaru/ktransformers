@@ -380,6 +380,8 @@ struct GeneralMOEConfig {
   // SGLang offload
   int num_gpu_experts = 0;              // Computed from gpu_experts_mask
   uint8_t* gpu_experts_mask = nullptr;  // Bool mask: true = expert on GPU
+  // (Prism partial path: read once per call through AMX_MOE_BASE::snapshot_expert_mask; a masked
+  //  expert's slots are zero-written, see "Per-expert skip mask" in operators/amx/moe_base.hpp.)
   void* physical_to_logical_map = nullptr;
 
   // Compute num_gpu_experts from gpu_experts_mask

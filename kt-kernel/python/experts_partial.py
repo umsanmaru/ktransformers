@@ -120,6 +120,7 @@ class PartialMoEWrapper:
         self._moe = None
         self._sparsity_tables = None  # 설치되면 wrapper 수명 내내 보관
         self._keep_counter = None
+        self._expert_masks = {}  # node -> mask tensor set by set_node_gpu_experts_mask
 
     # ── Stage 2: 로딩 (kt SFT 텐서 주입 경로와 동형) ─────────────────────
     def load_weights_from_tensors(
@@ -319,11 +320,24 @@ class PartialMoEWrapper:
     # weights_ptr: fp32 [qlen][k] 라우터 가중 pinned. 0 = dense.
     # sparse는 decode 전용이므로 qlen != 1에 주면 C++가 즉사시킨다.
     def set_node_gpu_experts_mask(self, node: int, mask: "torch.Tensor | None") -> None:
-        """노드 인스턴스별 expert skip 마스크 (uint8 [E], pinned 권장; C++가 매 호출 읽으므로
-        호출자가 참조를 유지해야 한다). None = 마스크 해제."""
+        """Per-node expert skip mask: contiguous CPU uint8 [E] (pinned if a GPU stream writes it),
+        None = no mask. An expert with mask[e] != 0 gets exactly zero from this node in both phases
+        (its slots are zero-written) and costs no per-row work.
+
+        Each forward call copies the mask once at its start, so writing the tensor in place takes
+        effect on the next call; flip it between layer steps, not between the gate/up and the down
+        call of one step. The wrapper keeps a reference to the tensor; replace it (call this again)
+        only when no forward call of this layer is in flight."""
         if self._moe is None:
             raise RuntimeError("weights not loaded")
+        if mask is not None:
+            E = self._config.expert_num
+            if (mask.dtype != torch.uint8 or mask.numel() != E or not mask.is_contiguous()
+                    or mask.device.type != "cpu"):
+                raise ValueError(f"mask must be a contiguous CPU uint8 [{E}] tensor, got "
+                                 f"{mask.dtype} {tuple(mask.shape)} device={mask.device}")
         self._moe.set_node_gpu_experts_mask(int(node), 0 if mask is None else mask.data_ptr())
+        self._expert_masks[int(node)] = mask  # C++ reads it through the raw pointer on every call
 
     def cold_slab_views(self) -> list:
         """(node, proj)별 packed B slab 기술자 — sglang prism의 cold GPU 읽기용.
