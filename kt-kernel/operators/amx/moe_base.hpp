@@ -178,10 +178,57 @@ class AMX_MOE_BASE {
     return static_cast<char*>(cold_slab_[proj]) + cold_slab_off_[proj][expert];
   }
 
+  // ── Per-expert skip mask on the Prism partial path ───────────────────────
+  //
+  // Semantics: with mask[e] != 0 on this node, every routed slot (m, j) that selects e gets
+  // exactly zero from this node in both phases (gate/up and down): the node writes zeros into its
+  // own column range of that slot's output row and does no per-row work for e (no gather, pack,
+  // mask/plan build, GEMM or copy-out). Unmasked slots are bit-identical to a call without a mask.
+  // This holds also when *every* routed slot of the call is skipped: the output rows are still
+  // zero-written, never left as they were (the caller's staging buffer is reused across calls and
+  // adds the partials, so stale rows would be added again).
+  //
+  // Read point: each forward_*_partial call loads the mask pointer and copies the [E] bytes once,
+  // at its start, on the thread that runs this node's routing (before any worker reads it). The
+  // whole call — routing, carve, pack, GEMM and export — uses that copy. So:
+  //  - A host may write the mask array in place at any time. A write that completes before a call
+  //    is submitted (or its flag-sync site is rung) is seen by that call; a write racing with a
+  //    running call is seen either fully by that call or by the next one, per byte, and the call
+  //    stays self-consistent either way.
+  //  - gate/up and down are separate calls, each with its own copy. Flip the mask only between
+  //    layer steps, not between the gate/up and the down call of one step, or the two phases of an
+  //    expert will disagree about who computes it.
+  //  - Replacing the pointer (set_gpu_experts_mask) is atomic. The previous array must stay valid
+  //    until any call that may have loaded it has finished (e.g. replace only after a sync).
+  // Without a mask (nullptr) nothing changes: only the load-time geometry skip (zero cold rows) applies.
+  std::vector<uint8_t> m_mask_snap_;  // [E] copy taken at the start of each partial call
+  bool m_mask_on_ = false;            // a mask was set when the copy was taken
+
+  void snapshot_expert_mask() {
+    const uint8_t* mask = __atomic_load_n(&config_.gpu_experts_mask, __ATOMIC_ACQUIRE);
+    m_mask_on_ = mask != nullptr;
+    if (!m_mask_on_) return;
+    const int E = config_.expert_num;
+    if ((int)m_mask_snap_.size() != E) m_mask_snap_.resize(E);
+    for (int e = 0; e < E; ++e) m_mask_snap_[e] = __atomic_load_n(mask + e, __ATOMIC_RELAXED);
+  }
+  bool masked_out(int64_t e) const {
+    return e < 0 || e >= config_.expert_num || (m_mask_on_ && m_mask_snap_[e]);
+  }
+  // Phase skips of the partial path: snapshot mask, or no cold rows for this phase (geometry).
+  // Same rule as GeneralMOEConfig::skip_gateup / skip_down, with the live mask replaced by the copy.
+  bool skip_gu(int64_t e) const {
+    return masked_out(e) ||
+           (config_.partial.enabled && config_.gate_k((int)e) == 0 && config_.up_k((int)e) == 0);
+  }
+  bool skip_dn(int64_t e) const { return masked_out(e) || (config_.partial.enabled && config_.down_k((int)e) == 0); }
+
  public:
-  // Prism cold hybrid: 이 노드 인스턴스만의 expert skip 마스크 (TP 공용 포인터 대신).
-  // 마스크가 1인 expert는 이 노드가 계산하지 않고 partial 행을 0으로 채운다.
-  void set_gpu_experts_mask(const uint8_t* mask) { config_.gpu_experts_mask = const_cast<uint8_t*>(mask); }
+  // Prism cold hybrid / expert pool: this node instance's own expert skip mask (uint8 [E], nullptr = none).
+  // See "Per-expert skip mask" above for the semantics and who may write it when.
+  void set_gpu_experts_mask(const uint8_t* mask) {
+    __atomic_store_n(&config_.gpu_experts_mask, const_cast<uint8_t*>(mask), __ATOMIC_RELEASE);
+  }
 
  public:
   // Prism cold GPU view (sglang prism이 cudaHostRegister + grouped GEMM으로 소비).
@@ -439,7 +486,8 @@ class AMX_MOE_BASE {
   //   out  : bf16 [qlen × k × 2·n_total], 열 [0,n_total)=gate,
   //          [n_total,2·n_total)=up. TP 노드는 자기 inter shard 열 구간만
   //          쓴다 (gate/up은 열 분할이라 노드 간 합산 없음). overwrite
-  //          의미론 — skip된 expert slot은 미기록(undefined).
+  //          의미론 — skip된 expert slot(마스크 또는 0행 기하)은 0으로 쓴다,
+  //          전 slot이 skip인 호출도 마찬가지다 ("Per-expert skip mask" 참조).
   //
   // decode(qlen==1)는 x에서 직접 pack하는 빠른 경로, qlen>1은 kt
   // forward_prefill과 동형의 토큰 그룹핑(gather가 밴드 슬라이싱을 흡수 —
@@ -451,8 +499,12 @@ class AMX_MOE_BASE {
       // full-width 입력을 그대로 넘긴다 — 어느 열을 읽을지는 인스턴스에
       // 구워진 기하가 안다 (계약 ②-3). 단일 행이라 row stride 무관.
       const ggml_bf16_t* x_full = (const ggml_bf16_t*)input;
+      snapshot_expert_mask();
       int activated_expert = prepare_gateup_routing(k, expert_ids);
       if (activated_expert == 0) {
+        // Every routed slot is skipped: no work, but the rows must still be zero-written.
+        m_sparse_active_ = false;
+        export_gateup_partial(qlen, k, expert_ids, (ggml_bf16_t*)out);
         return;
       }
       carve_gateup_decode(activated_expert, qlen);
@@ -465,8 +517,10 @@ class AMX_MOE_BASE {
     // prefill: 토큰별 마스크는 B 재사용을 깨서 이득이 없다 (prefill-dense).
     m_sparse_active_ = false;
     PartialTimer tm("gateup", tp_part_idx, qlen);
+    snapshot_expert_mask();
     int activated_expert = prepare_prefill_routing(qlen, k, expert_ids, /*down_stage=*/false);
     if (activated_expert == 0) {
+      export_gateup_partial(qlen, k, expert_ids, (ggml_bf16_t*)out);  // all skipped: zero rows
       return;
     }
     tm.lap("prep");
@@ -800,7 +854,7 @@ class AMX_MOE_BASE {
           const int j = dual ? (t >> 1) : t;
           const bool do_up = dual && (t & 1);
           const int64_t e = expert_ids[j];
-          if (config_.skip_gateup(e)) {
+          if (skip_gu(e)) {
             return;
           }
           // 점수 테이블도 weight와 같은 인덱스로 gather되어 들어오므로, expert
@@ -900,7 +954,7 @@ class AMX_MOE_BASE {
         k, nullptr,
         [&](int j) {
           const int64_t e = expert_ids[j];
-          if (config_.skip_down(e)) {
+          if (skip_dn(e)) {
             return;
           }
           const size_t off = (size_t)config_.down_row_base(e);
@@ -937,7 +991,7 @@ class AMX_MOE_BASE {
     int activated_expert = 0;
     std::fill(m_local_num_.begin(), m_local_num_.end(), 0);
     for (int i = 0; i < k; i++) {
-      if (config_.skip_gateup(expert_ids[i])) {
+      if (skip_gu(expert_ids[i])) {
         continue;
       }
       m_local_pos_[0][i] = 0;  // export가 pos 기반이라 decode도 채운다 (퇴화값)
@@ -1037,7 +1091,7 @@ class AMX_MOE_BASE {
     for (int i = 0; i < qlen; i++) {
       for (int j = 0; j < k; j++) {
         const int64_t e_ = expert_ids[i * k + j];
-        if (down_stage ? config_.skip_down(e_) : config_.skip_gateup(e_)) {
+        if (down_stage ? skip_dn(e_) : skip_gu(e_)) {
           continue;
         }
         m_local_pos_[i][j] = m_local_num_[expert_ids[i * k + j]]++;
@@ -1128,7 +1182,7 @@ class AMX_MOE_BASE {
     direct_or_pool(qlen, [&](int i) {
       for (int j = 0; j < k; j++) {
         const int64_t e = expert_ids[i * k + j];
-        if (config_.skip_gateup(e)) {
+        if (skip_gu(e)) {
           continue;
         }
         const ggml_bf16_t* row = x + (size_t)i * config_.hidden_size;
@@ -1168,7 +1222,7 @@ class AMX_MOE_BASE {
       for (int j = 0; j < k; j++) {
         int64_t e = expert_ids[m * k + j];
         ggml_bf16_t* dst = out + ((size_t)m * k + j) * row_elems;
-        if (config_.skip_gateup(e)) {
+        if (skip_gu(e)) {
           // 이 expert는 다른 소비자(GPU cold hybrid)가 계산한다 — 우리 열 구간을
           // 0으로 채워 rejoin 합에서 무해하게 한다 (staging은 재사용 버퍼라 stale).
           std::memset(dst + n_off, 0, inter * sizeof(ggml_bf16_t));
@@ -1209,12 +1263,15 @@ class AMX_MOE_BASE {
   //        [down.offset, +down.rows)만 읽는다.
   //   out: bf16 [qlen × k × hidden_FULL]. down은 N(hidden) 축 노드 분할이라
   //        이 노드는 자기 shard 열 [down_n.offset, +down_n.rows)만 쓴다.
-  //        overwrite 의미론 — skip slot 미기록(undefined).
+  //        overwrite 의미론 — skip slot은 0으로 쓴다 (전 slot skip 포함).
   void forward_down_partial(int qlen, int k, const int64_t* expert_ids, const void* act, void* out,
                             const float* weights = nullptr) {
     if (qlen == 1) {
+      snapshot_expert_mask();
       int activated_expert = prepare_down_routing(k, expert_ids);
       if (activated_expert == 0) {
+        m_sparse_active_ = false;
+        export_down_partial(qlen, k, expert_ids, (ggml_bf16_t*)out);  // all skipped: zero rows
         return;
       }
       carve_down_decode(k, expert_ids, qlen);
@@ -1226,8 +1283,10 @@ class AMX_MOE_BASE {
     }
     m_sparse_active_ = false;  // prefill-dense
     PartialTimer tm("down", tp_part_idx, qlen);
+    snapshot_expert_mask();
     int activated_expert = prepare_prefill_routing(qlen, k, expert_ids, /*down_stage=*/true);
     if (activated_expert == 0) {
+      export_down_partial(qlen, k, expert_ids, (ggml_bf16_t*)out);  // all skipped: zero rows
       return;
     }
     tm.lap("prep");
@@ -1247,7 +1306,7 @@ class AMX_MOE_BASE {
     int activated_expert = 0;
     std::fill(m_local_num_.begin(), m_local_num_.end(), 0);
     for (int i = 0; i < k; i++) {
-      if (config_.skip_down(expert_ids[i])) {
+      if (skip_dn(expert_ids[i])) {
         continue;
       }
       m_local_pos_[0][i] = 0;  // export가 pos 기반 (decode 퇴화값)
@@ -1275,7 +1334,7 @@ class AMX_MOE_BASE {
     ggml_bf16_t* gather_cursor = m_local_input_;  // 인덱스형 gather 목적지
     for (int j = 0; j < k; j++) {
       int64_t e = expert_ids[j];
-      if (config_.skip_down(e)) {
+      if (skip_dn(e)) {
         continue;
       }
       size_t max_m = (qlen + M_STEP - 1) / M_STEP * M_STEP;
@@ -1366,7 +1425,7 @@ class AMX_MOE_BASE {
     direct_or_pool(qlen, [&](int i) {
       for (int j = 0; j < k; j++) {
         const int64_t e = expert_ids[i * k + j];
-        if (config_.skip_down(e)) {
+        if (skip_dn(e)) {
           continue;
         }
         const size_t band = (size_t)config_.down_k(e);
@@ -1392,7 +1451,7 @@ class AMX_MOE_BASE {
       for (int j = 0; j < k; j++) {
         int64_t e = expert_ids[m * k + j];
         ggml_bf16_t* dst = out + ((size_t)m * k + j) * h_total;
-        if (config_.skip_down(e)) {
+        if (skip_dn(e)) {
           std::memset(dst + n_off, 0, rows * sizeof(ggml_bf16_t));  // GPU cold hybrid 몫
           continue;
         }
