@@ -33,6 +33,13 @@
 // wait memop stays pending; if the stream still does not drain, the flag words are leaked rather than freed
 // under a possibly pending GPU write.
 //
+// The round trip alone decides. Device attributes are only reported (in the failure reason and in the
+// probe's one-line log): the 32-bit v2 memops kt calls (cuStreamWriteValue32_v2 / cuStreamWaitValue32_v2)
+// have no capability attribute of their own. CU_DEVICE_ATTRIBUTE_CAN_USE_STREAM_MEM_OPS_V1 (92) and the
+// other *_V1 attributes (93, 94) describe the deprecated v1 memop API and read 0 on drivers where the v2
+// round trip works (seen with driver 590.48.01, CUDA 13.1); 122 and 123 cover only the 64-bit and
+// WAIT_VALUE_NOR variants, which flag-sync does not use.
+//
 // device_flags=false allocates the two words in ordinary memory: the protocol can then be driven from the
 // host (ring_host/wait_host) for CPU-only tests and micro-benchmarks, without a CUDA context.
 #ifndef CPUINFER_FLAG_SYNC_H
@@ -99,8 +106,12 @@ struct Driver {
   static constexpr unsigned int kStreamWaitValueEq = 0x1;
   static constexpr unsigned int kStreamWriteValueDefault = 0x0;
   static constexpr unsigned int kStreamNonBlocking = 0x1;          // CU_STREAM_NON_BLOCKING
-  static constexpr int kAttrCanUseStreamMemOps = 92;               // CU_DEVICE_ATTRIBUTE_CAN_USE_STREAM_MEM_OPS(_V1)
   static constexpr int kErrorNotReady = 600;                       // CUDA_ERROR_NOT_READY
+  // memop-related CUdevice_attribute values, reported by the probe (informational, see the header)
+  static constexpr std::pair<int, const char*> kMemOpAttrs[] = {
+      {92, "CAN_USE_STREAM_MEM_OPS_V1"},  {93, "CAN_USE_64_BIT_STREAM_MEM_OPS_V1"},
+      {94, "CAN_USE_STREAM_WAIT_VALUE_NOR_V1"}, {98, "CAN_FLUSH_REMOTE_WRITES"},
+      {122, "CAN_USE_64_BIT_STREAM_MEM_OPS"}, {123, "CAN_USE_STREAM_WAIT_VALUE_NOR"}};
 
   PfnMemHostAlloc mem_host_alloc = nullptr;
   PfnMemFreeHost mem_free_host = nullptr;
@@ -220,22 +231,66 @@ class FlagSync {
 
   // ── start-up probe: one real GPU round trip on a private stream, bounded by timeout_ms ────────
   // Returns "" when it completed, else the reason. Needs a running coordinator with device flags and the
-  // CUDA context current on the calling thread. Never leaves a wait memop pending (see the header).
+  // CUDA context current on the calling thread. Never leaves a wait memop pending (see the header). The
+  // round trip uses the production flag words (cuMemHostAlloc, device-mapped) and the production
+  // signal()/wait() calls; device attributes are reported, never decisive.
   std::string probe_device(int64_t timeout_ms) {
     if (!running()) return "coordinator not started";
     if (!device_flags_) return "started with device_flags=false (host-only flags)";
     auto& d = Driver::get();
     if (!d.stream_create || !d.stream_query || !d.stream_destroy)
       return "libcuda entry points cuStreamCreate/cuStreamQuery/cuStreamDestroy not found";
-    if (d.ctx_get_device && d.device_get_attribute) {
-      int dev = 0, v = 0;
-      // a failed query (attribute retired by a future driver) is not a verdict: the round trip decides
-      if (d.ctx_get_device(&dev) == 0 && d.device_get_attribute(&v, Driver::kAttrCanUseStreamMemOps, dev) == 0 &&
-          v == 0)
-        return "device attribute CU_DEVICE_ATTRIBUTE_CAN_USE_STREAM_MEM_OPS is 0 (stream memops not supported)";
-    }
+    const std::string attrs = memop_attributes_();
     if (probe_site_ == 0) probe_site_ = register_site(Site{});  // no tasks: the coordinator only answers
     const uint32_t site = probe_site_;
+    const int64_t start = now_ns();
+    std::string why = round_trip_(site, timeout_ms);
+    if (why.empty()) {
+      fprintf(stderr, "[kt flag_sync] probe: GPU stream-memop round trip ok (%.0f us); %s\n",
+              (now_ns() - start) / 1e3, attrs.c_str());
+      return why;
+    }
+    // A memop the driver rejects returns an error at enqueue (not sticky) and a timeout is answered from the
+    // host, so neither should leave the context unusable. An asynchronous fault would; report it rather than
+    // let the host-node fallback fail later without a hint.
+    const int health = context_health_();
+    if (health != 0)
+      why += "; the CUDA context reports CUresult " + std::to_string(health) +
+             " afterwards (sticky error: this process cannot use the GPU)";
+    return why + " (" + attrs + ")";
+  }
+
+ private:
+  // "device attributes (informational): NAME(num)=v ..." for the current context's device
+  std::string memop_attributes_() const {
+    auto& d = Driver::get();
+    int dev = 0;
+    if (!d.ctx_get_device || !d.device_get_attribute || d.ctx_get_device(&dev) != 0)
+      return "device attributes unavailable";
+    std::string out = "device attributes (informational):";
+    for (const auto& a : Driver::kMemOpAttrs) {
+      int v = 0;
+      const int rc = d.device_get_attribute(&v, a.first, dev);
+      out += std::string(" ") + a.second + "(" + std::to_string(a.first) + ")=" +
+             (rc == 0 ? std::to_string(v) : "err" + std::to_string(rc));
+    }
+    return out;
+  }
+
+  // CUresult of a no-op on a fresh stream: 0 when the context is usable, else its (sticky) error
+  int context_health_() const {
+    auto& d = Driver::get();
+    void* s = nullptr;
+    int rc = d.stream_create(&s, Driver::kStreamNonBlocking);
+    if (rc != 0) return rc;
+    rc = d.stream_query(s);
+    d.stream_destroy(s);
+    return rc;
+  }
+
+  // signal + wait on a private stream, polled until it drains, fails, or timeout_ms passes
+  std::string round_trip_(uint32_t site, int64_t timeout_ms) {
+    auto& d = Driver::get();
     void* s = nullptr;
     int rc = d.stream_create(&s, Driver::kStreamNonBlocking);
     if (rc != 0) return "cuStreamCreate failed, CUresult " + std::to_string(rc);
@@ -286,6 +341,7 @@ class FlagSync {
     return why;
   }
 
+ public:
   // ── host side: the same protocol driven by a CPU thread (tests, CPU-only micro-benchmarks) ──
   void ring_host(uint32_t site) {
     check_site_(site);
