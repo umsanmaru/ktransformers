@@ -726,6 +726,11 @@ PYBIND11_MODULE(kt_kernel_ext, m) {
             return out;
           },
           py::arg("task"), py::arg("n"), py::arg("gap_us") = 0, py::call_guard<py::gil_scoped_release>())
+      .def(
+          "flag_probe",
+          // start-up probe (flag_sync.h probe_device): "" = the GPU round trip works, else the reason
+          [](CPUInfer& self, int64_t timeout_ms) { return self.flag().probe_device(timeout_ms); },
+          py::arg("timeout_ms") = 3000, py::call_guard<py::gil_scoped_release>())
       .def("flag_stats", [](CPUInfer& self) { return self.flag().stats(); })
       .def("flag_take_error", [](CPUInfer& self) { return self.flag().take_last_error(); })
       .def("flag_ptrs", [](CPUInfer& self) { return std::make_pair(self.flag().ready_ptr(), self.flag().done_ptr()); })

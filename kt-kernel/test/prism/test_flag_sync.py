@@ -201,3 +201,42 @@ def test_watchdog_unblocks_a_stuck_site(monkeypatch):
         assert "watchdog" in ci.flag_take_error()
     finally:
         ci.flag_sync_stop()
+
+
+def test_probe_refuses_host_only_flags_and_stopped_coordinator():
+    """The start-up probe never touches CUDA when it cannot run: it returns a reason instead of raising."""
+    ci = kt_kernel_ext.CPUInfer(THREADS)
+    assert "not started" in ci.flag_probe(100)
+    ci.flag_sync_start(-1, 1000, 50, False)
+    try:
+        assert "host-only" in ci.flag_probe(100)
+        sites = ci.flag_stats()[2]
+        assert sites == 0                          # the probe registers nothing when it does not run
+    finally:
+        ci.flag_sync_stop()
+    assert not ci.flag_sync_running()
+
+
+def test_probe_gpu_round_trip():
+    """GPU only (not run on CPU machines): the probe passes on a device with stream memops, and the regular
+    signal/wait path still works after it (the probe site does not disturb site ids or the words)."""
+    torch_cuda = pytest.importorskip("torch").cuda
+    if not torch_cuda.is_available():
+        pytest.skip("CUDA required")
+    torch_cuda.synchronize()
+    ci = kt_kernel_ext.CPUInfer(THREADS)
+    ci.flag_sync_start(-1, 20000, 50, True)
+    try:
+        assert ci.flag_probe(3000) == ""
+        assert ci.flag_probe(3000) == ""           # repeatable, reuses its site
+        assert ci.flag_stats()[2] == 1
+        moe, _ = _moe(ci, seed=9)
+        b = _Buffers(1, seed=9)
+        site = ci.flag_register_site([b.gu_task(moe)])
+        s = torch_cuda.Stream()
+        ci.flag_signal(s.cuda_stream, site)
+        ci.flag_wait(s.cuda_stream, site)
+        s.synchronize()
+        assert torch.equal(b.gu, tp.run_gateup(moe, b.ids, b.x))
+    finally:
+        ci.flag_sync_stop()

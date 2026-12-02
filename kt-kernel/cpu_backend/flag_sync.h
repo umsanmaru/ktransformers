@@ -23,6 +23,15 @@
 // stays unanswered, or one site runs, longer than the timeout, it logs an error and writes done itself so the
 // GPU stream cannot hang forever (that step's partial is then undefined; errors are counted). A late
 // coordinator write of the same id afterwards is harmless: the GPU resets done and waits for a new id.
+// The stuck task is not cancelled. A watchdog release, like a task exception, is therefore fatal for a
+// server: the sglang side polls stats()/take_last_error() and shuts the server down on any error.
+//
+// Start-up probe (probe_device): stream memops are not usable under every driver model (some vGPU set-ups,
+// old drivers). Before any graph is captured the caller rings a registered no-op site on a private stream
+// with the same memops and waits for the coordinator's answer, bounded by a timeout; on failure it stops
+// the coordinator and keeps the host-node path. A timed-out probe answers the doorbell from the host so no
+// wait memop stays pending; if the stream still does not drain, the flag words are leaked rather than freed
+// under a possibly pending GPU write.
 //
 // device_flags=false allocates the two words in ordinary memory: the protocol can then be driven from the
 // host (ring_host/wait_host) for CPU-only tests and micro-benchmarks, without a CUDA context.
@@ -81,16 +90,29 @@ struct Driver {
   using PfnMemFreeHost = int (*)(void*);
   using PfnMemHostGetDevicePointer = int (*)(unsigned long long*, void*, unsigned int);
   using PfnStreamValue32 = int (*)(void*, unsigned long long, unsigned int, unsigned int);
+  using PfnStreamCreate = int (*)(void**, unsigned int);
+  using PfnStream = int (*)(void*);
+  using PfnCtxGetDevice = int (*)(int*);
+  using PfnDeviceGetAttribute = int (*)(int*, int, int);
   static constexpr unsigned int kMemHostAllocPortable = 0x01;
   static constexpr unsigned int kMemHostAllocDeviceMap = 0x02;
   static constexpr unsigned int kStreamWaitValueEq = 0x1;
   static constexpr unsigned int kStreamWriteValueDefault = 0x0;
+  static constexpr unsigned int kStreamNonBlocking = 0x1;          // CU_STREAM_NON_BLOCKING
+  static constexpr int kAttrCanUseStreamMemOps = 92;               // CU_DEVICE_ATTRIBUTE_CAN_USE_STREAM_MEM_OPS(_V1)
+  static constexpr int kErrorNotReady = 600;                       // CUDA_ERROR_NOT_READY
 
   PfnMemHostAlloc mem_host_alloc = nullptr;
   PfnMemFreeHost mem_free_host = nullptr;
   PfnMemHostGetDevicePointer mem_host_get_device_pointer = nullptr;
   PfnStreamValue32 stream_write_value32 = nullptr;
   PfnStreamValue32 stream_wait_value32 = nullptr;
+  // probe only (optional: a missing one makes the probe fail, not start())
+  PfnStreamCreate stream_create = nullptr;
+  PfnStream stream_query = nullptr;
+  PfnStream stream_destroy = nullptr;
+  PfnCtxGetDevice ctx_get_device = nullptr;
+  PfnDeviceGetAttribute device_get_attribute = nullptr;
 
   static Driver& get() {
     static Driver d = load();
@@ -117,6 +139,11 @@ struct Driver {
         (PfnMemHostGetDevicePointer)sym(h, "cuMemHostGetDevicePointer_v2", "cuMemHostGetDevicePointer");
     d.stream_write_value32 = (PfnStreamValue32)sym(h, "cuStreamWriteValue32_v2", "cuStreamWriteValue32");
     d.stream_wait_value32 = (PfnStreamValue32)sym(h, "cuStreamWaitValue32_v2", "cuStreamWaitValue32");
+    d.stream_create = (PfnStreamCreate)sym(h, "cuStreamCreate", nullptr);
+    d.stream_query = (PfnStream)sym(h, "cuStreamQuery", nullptr);
+    d.stream_destroy = (PfnStream)sym(h, "cuStreamDestroy_v2", "cuStreamDestroy");
+    d.ctx_get_device = (PfnCtxGetDevice)sym(h, "cuCtxGetDevice", nullptr);
+    d.device_get_attribute = (PfnDeviceGetAttribute)sym(h, "cuDeviceGetAttribute", nullptr);
     return d;
   }
 };
@@ -189,6 +216,74 @@ class FlagSync {
     auto& d = Driver::get();
     check_cu_(d.stream_wait_value32((void*)stream, done_dev_, site, Driver::kStreamWaitValueEq),
               "cuStreamWaitValue32(done)");
+  }
+
+  // ── start-up probe: one real GPU round trip on a private stream, bounded by timeout_ms ────────
+  // Returns "" when it completed, else the reason. Needs a running coordinator with device flags and the
+  // CUDA context current on the calling thread. Never leaves a wait memop pending (see the header).
+  std::string probe_device(int64_t timeout_ms) {
+    if (!running()) return "coordinator not started";
+    if (!device_flags_) return "started with device_flags=false (host-only flags)";
+    auto& d = Driver::get();
+    if (!d.stream_create || !d.stream_query || !d.stream_destroy)
+      return "libcuda entry points cuStreamCreate/cuStreamQuery/cuStreamDestroy not found";
+    if (d.ctx_get_device && d.device_get_attribute) {
+      int dev = 0, v = 0;
+      // a failed query (attribute retired by a future driver) is not a verdict: the round trip decides
+      if (d.ctx_get_device(&dev) == 0 && d.device_get_attribute(&v, Driver::kAttrCanUseStreamMemOps, dev) == 0 &&
+          v == 0)
+        return "device attribute CU_DEVICE_ATTRIBUTE_CAN_USE_STREAM_MEM_OPS is 0 (stream memops not supported)";
+    }
+    if (probe_site_ == 0) probe_site_ = register_site(Site{});  // no tasks: the coordinator only answers
+    const uint32_t site = probe_site_;
+    void* s = nullptr;
+    int rc = d.stream_create(&s, Driver::kStreamNonBlocking);
+    if (rc != 0) return "cuStreamCreate failed, CUresult " + std::to_string(rc);
+    std::string why;
+    try {
+      signal((intptr_t)s, site);
+      wait((intptr_t)s, site);
+    } catch (const std::exception& e) {
+      why = e.what();
+    }
+    const int64_t limit = (timeout_ms > 0 ? timeout_ms : 1) * 1000000LL;
+    bool drained = false;
+    for (const int64_t t0 = now_ns();;) {
+      rc = d.stream_query(s);
+      if (rc == 0) {
+        drained = true;
+        break;
+      }
+      if (rc != Driver::kErrorNotReady) {
+        if (why.empty()) why = "cuStreamQuery failed, CUresult " + std::to_string(rc);
+        drained = true;  // not pending: the stream reported an error
+        break;
+      }
+      if (now_ns() - t0 > limit) {
+        if (why.empty()) why = "GPU round trip did not complete within " + std::to_string(timeout_ms) + " ms";
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::microseconds(100));
+    }
+    if (!drained) {
+      // answer from the host so the pending wait (done == site) can finish; repeat in case the GPU's
+      // done = 0 write lands after ours
+      for (const int64_t t0 = now_ns(); now_ns() - t0 < limit;) {
+        __atomic_store_n(ready_, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(done_, site, __ATOMIC_RELEASE);
+        if (d.stream_query(s) != Driver::kErrorNotReady) {
+          drained = true;
+          break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+      if (!drained) {
+        leak_words_ = true;  // never free the words while the GPU may still write them
+        why += "; the probe stream did not drain (flag words leaked)";
+      }
+    }
+    d.stream_destroy(s);  // returns at once; a still pending stream is released when it drains
+    return why;
   }
 
   // ── host side: the same protocol driven by a CPU thread (tests, CPU-only micro-benchmarks) ──
@@ -356,6 +451,11 @@ class FlagSync {
   }
   void free_words_() {
     if (!words_) return;
+    if (leak_words_) {
+      words_ = ready_ = done_ = nullptr;
+      leak_words_ = false;
+      return;
+    }
     if (device_flags_) {
       Driver::get().mem_free_host(words_);
     } else {
@@ -375,6 +475,8 @@ class FlagSync {
   unsigned long long ready_dev_ = 0;
   unsigned long long done_dev_ = 0;
   bool device_flags_ = false;
+  bool leak_words_ = false;
+  uint32_t probe_site_ = 0;
 
   int coord_cpu_ = -1;
   int64_t spin_ns_ = 0;
