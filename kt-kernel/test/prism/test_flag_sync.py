@@ -218,8 +218,9 @@ def test_probe_refuses_host_only_flags_and_stopped_coordinator():
 
 
 def test_probe_gpu_round_trip():
-    """GPU only (not run on CPU machines): the probe passes on a device with stream memops, and the regular
-    signal/wait path still works after it (the probe site does not disturb site ids or the words)."""
+    """GPU only (not run on CPU machines): the probe passes whenever the v2 memop round trip works, whatever
+    the deprecated *_V1 memop attributes read, and the regular signal/wait path still works after it (the
+    probe site does not disturb site ids or the words)."""
     torch_cuda = pytest.importorskip("torch").cuda
     if not torch_cuda.is_available():
         pytest.skip("CUDA required")
@@ -238,5 +239,44 @@ def test_probe_gpu_round_trip():
         ci.flag_wait(s.cuda_stream, site)
         s.synchronize()
         assert torch.equal(b.gu, tp.run_gateup(moe, b.ids, b.x))
+    finally:
+        ci.flag_sync_stop()
+
+
+def test_probe_timeout_is_answered_and_leaves_cuda_usable():
+    """GPU only: a probe the coordinator cannot answer in time (it first waits for a long queue backlog) fails
+    with the timeout reason and the device attributes; the host answers the doorbell, so the probe stream
+    drains (no leaked words), the CUDA context stays usable, and the same coordinator then passes the probe
+    and serves GPU round trips again."""
+    torch_cuda = pytest.importorskip("torch").cuda
+    if not torch_cuda.is_available():
+        pytest.skip("CUDA required")
+    torch_cuda.synchronize()
+    ci = kt_kernel_ext.CPUInfer(THREADS)
+    ci.flag_sync_start(-1, 20000, 50, True)
+    try:
+        moe, _ = _moe(ci, seed=10)
+        q = _Buffers(16, seed=11)
+        t0 = time.perf_counter()
+        while time.perf_counter() - t0 < 0.05:
+            for _ in range(200):
+                ci.submit(q.gu_task(moe))         # backlog: the coordinator waits for the queue to drain
+        why = ci.flag_probe(5)
+        ci.sync()
+        assert "did not complete within 5 ms" in why, why
+        assert "leaked" not in why and "sticky" not in why, why
+        assert "CAN_USE_STREAM_MEM_OPS_V1(92)=" in why, why
+        x = torch.arange(1024, device="cuda", dtype=torch.float32)
+        assert float((x * 2).sum()) == 1047552.0  # the context is not poisoned
+        torch_cuda.synchronize()
+        assert ci.flag_probe(3000) == ""
+        b = _Buffers(1, seed=12)
+        site = ci.flag_register_site([b.gu_task(moe)])
+        s = torch_cuda.Stream()
+        ci.flag_signal(s.cuda_stream, site)
+        ci.flag_wait(s.cuda_stream, site)
+        s.synchronize()
+        assert torch.equal(b.gu, tp.run_gateup(moe, b.ids, b.x))
+        assert ci.flag_stats()[1] == 0
     finally:
         ci.flag_sync_stop()
