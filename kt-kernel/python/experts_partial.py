@@ -346,6 +346,18 @@ class PartialMoEWrapper:
             qlen_ptr, k, expert_ids_ptr, act_ptr, out_ptr, weights_ptr)
         self._submit(task, cuda_stream)
 
+    # Prism flag-sync: the same tasks without submitting them. The caller registers them as a site with
+    # CPUInfer.flag_register_site and rings it from the stream (cpu_backend/flag_sync.h).
+    def forward_gateup_task(self, qlen_ptr: int, k: int, expert_ids_ptr: int, x_ptr: int, out_ptr: int,
+                            weights_ptr: int = 0):
+        return self._require_loaded().forward_gateup_partial_task(
+            qlen_ptr, k, expert_ids_ptr, x_ptr, out_ptr, weights_ptr)
+
+    def forward_down_task(self, qlen_ptr: int, k: int, expert_ids_ptr: int, act_ptr: int, out_ptr: int,
+                          weights_ptr: int = 0):
+        return self._require_loaded().forward_down_partial_task(
+            qlen_ptr, k, expert_ids_ptr, act_ptr, out_ptr, weights_ptr)
+
     def _submit(self, task, cuda_stream: Optional[int]) -> None:
         if cuda_stream is None:
             self._cpuinfer.submit(task)

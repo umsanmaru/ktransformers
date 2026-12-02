@@ -674,6 +674,66 @@ PYBIND11_MODULE(kt_kernel_ext, m) {
       .def("submit_with_cuda_stream", &CPUInfer::submit_with_cuda_stream)
       .def("signal_task", &CPUInfer::signal_task, py::arg("flag_ptr"), py::arg("value"))
 #endif
+      // Prism flag-sync (cpu_backend/flag_sync.h). signal/wait enqueue stream memops (graph-capturable);
+      // ring_host/wait_host drive the same protocol from a CPU thread (tests, CPU-only benches).
+      .def("flag_sync_start", &CPUInfer::flag_sync_start, py::arg("coord_cpu") = -1, py::arg("spin_us") = 50000,
+           py::arg("idle_sleep_us") = 50, py::arg("device_flags") = true)
+      .def("flag_sync_stop", &CPUInfer::flag_sync_stop, py::call_guard<py::gil_scoped_release>())
+      .def("flag_sync_running", [](CPUInfer& self) { return self.flag().running(); })
+      .def("flag_register_site", &CPUInfer::flag_register_site, py::arg("tasks"))
+      .def(
+          "flag_signal",
+          [](CPUInfer& self, intptr_t stream, uint32_t site) { self.flag().signal(stream, site); },
+          py::arg("stream"), py::arg("site"))
+      .def(
+          "flag_wait", [](CPUInfer& self, intptr_t stream, uint32_t site) { self.flag().wait(stream, site); },
+          py::arg("stream"), py::arg("site"))
+      .def(
+          "flag_ring_host", [](CPUInfer& self, uint32_t site) { self.flag().ring_host(site); }, py::arg("site"))
+      .def(
+          "flag_wait_host",
+          [](CPUInfer& self, uint32_t site, int64_t timeout_us) { return self.flag().wait_host(site, timeout_us); },
+          py::arg("site"), py::arg("timeout_us") = 0, py::call_guard<py::gil_scoped_release>())
+      .def(
+          "flag_roundtrip_host",
+          // ring + wait in C++, n times with gap_us of sleep between: returns per-call latency in ns
+          [](CPUInfer& self, uint32_t site, int n, int64_t gap_us) {
+            std::vector<int64_t> out;
+            out.reserve(n);
+            for (int i = 0; i < n; i++) {
+              if (gap_us > 0) std::this_thread::sleep_for(std::chrono::microseconds(gap_us));
+              int64_t t0 = prism_flag::now_ns();
+              self.flag().ring_host(site);
+              if (!self.flag().wait_host(site, 10000000)) throw std::runtime_error("flag_roundtrip_host: timeout");
+              out.push_back(prism_flag::now_ns() - t0);
+            }
+            return out;
+          },
+          py::arg("site"), py::arg("n"), py::arg("gap_us") = 0, py::call_guard<py::gil_scoped_release>())
+      .def(
+          "queue_roundtrip_host",
+          // the existing path without CUDA: submit(task) + sync() n times (queue worker cv wakeup + notify)
+          [](CPUInfer& self, std::pair<intptr_t, intptr_t> task, int n, int64_t gap_us) {
+            std::vector<int64_t> out;
+            out.reserve(n);
+            for (int i = 0; i < n; i++) {
+              if (gap_us > 0) std::this_thread::sleep_for(std::chrono::microseconds(gap_us));
+              int64_t t0 = prism_flag::now_ns();
+              self.submit(task);
+              self.sync(0);
+              out.push_back(prism_flag::now_ns() - t0);
+            }
+            return out;
+          },
+          py::arg("task"), py::arg("n"), py::arg("gap_us") = 0, py::call_guard<py::gil_scoped_release>())
+      .def(
+          "flag_probe",
+          // start-up probe (flag_sync.h probe_device): "" = the GPU round trip works, else the reason
+          [](CPUInfer& self, int64_t timeout_ms) { return self.flag().probe_device(timeout_ms); },
+          py::arg("timeout_ms") = 3000, py::call_guard<py::gil_scoped_release>())
+      .def("flag_stats", [](CPUInfer& self) { return self.flag().stats(); })
+      .def("flag_take_error", [](CPUInfer& self) { return self.flag().take_last_error(); })
+      .def("flag_ptrs", [](CPUInfer& self) { return std::make_pair(self.flag().ready_ptr(), self.flag().done_ptr()); })
       ;
 
   auto linear_module = m.def_submodule("linear");

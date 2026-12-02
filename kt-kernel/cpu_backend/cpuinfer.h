@@ -46,6 +46,7 @@
 #include "llama.cpp/ggml-impl.h"
 #include "task_queue.h"
 #include "worker_pool.h"
+#include "flag_sync.h"
 
 class CPUInfer {
  public:
@@ -77,6 +78,7 @@ class CPUInfer {
 
   ~CPUInfer() {
     printf("CPUInfer[0x%lx]: Goodbye\n", (intptr_t)this);
+    flag_.stop();  // before the pool and queue it may still be using
     delete backend_;
     delete task_queue_;
   }
@@ -88,6 +90,11 @@ class CPUInfer {
 
   template <typename Func, typename Obj, typename... Args>
   void enqueue(Func f, Obj* obj, Args... args) {
+    // Prism flag-sync: on the coordinator thread a task body runs inline (no queue-worker hop, no wakeup).
+    if (inline_enqueue_) {
+      std::invoke(f, *obj, args...);
+      return;
+    }
     task_queue_->enqueue([=]() { std::invoke(f, *obj, args...); });
   }
 
@@ -187,6 +194,41 @@ class CPUInfer {
  public:
   WorkerPool* backend_;
   TaskQueue* task_queue_;
+
+  // ── Prism flag-sync: host-node-free GPU<->CPU handshake (default off; see flag_sync.h) ──────
+  void flag_sync_start(int coord_cpu, int64_t spin_us, int64_t idle_sleep_us, bool device_flags) {
+    flag_.start(coord_cpu, spin_us, idle_sleep_us, device_flags,
+                [this](const prism_flag::Site& site) { flag_run_site_(site); });
+  }
+  void flag_sync_stop() { flag_.stop(); }
+  // tasks: (fn, args) pairs as returned by *_task(); args' first field is the CPUInfer* slot, filled here
+  // as submit() does. The pairs must stay alive (kt task args are permanent allocations).
+  uint32_t flag_register_site(const std::vector<std::pair<intptr_t, intptr_t>>& tasks) {
+    prism_flag::Site site;
+    for (auto& t : tasks) {
+      void* args = (void*)t.second;
+      *((CPUInfer**)args) = this;
+      site.tasks.emplace_back((void (*)(void*))t.first, args);
+    }
+    return flag_.register_site(std::move(site));
+  }
+  prism_flag::FlagSync& flag() { return flag_; }
+
+ private:
+  static inline thread_local bool inline_enqueue_ = false;
+  prism_flag::FlagSync flag_;
+
+  void flag_run_site_(const prism_flag::Site& site) {
+    // Queue tasks (eager paths) are always followed by a sync in stream order, so the queue is drained
+    // before the GPU can ring a doorbell. Check anyway: two do_numa_job callers at once would corrupt the
+    // pool's shared job state.
+    while (!task_queue_->idle()) prism_flag::cpu_relax();
+    struct Inline {
+      Inline() { inline_enqueue_ = true; }
+      ~Inline() { inline_enqueue_ = false; }
+    } guard;
+    for (auto& t : site.tasks) t.first(t.second);
+  }
 };
 
 #endif
